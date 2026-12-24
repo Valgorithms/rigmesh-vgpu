@@ -61,13 +61,32 @@ jobs:
           '
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
-      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev
+      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev mesa-vulkan-drivers
       - run: cmake -S native/vulkan_icd -B native/vulkan_icd/build
       - run: cmake --build native/vulkan_icd/build
-      - run: ctest --test-dir native/vulkan_icd/build --output-on-failure
+      - run: ctest --test-dir native/vulkan_icd/build --output-on-failure -V
+
+  build-windows-icd:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Khronos Vulkan Headers
+        shell: pwsh
+        run: git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
+      - name: Build rigmesh_vgpu_icd.dll
+        shell: pwsh
+        run: |
+          cmake -S native/vulkan_icd -B native/vulkan_icd/build -DVULKAN_HEADERS_DIR="${PWD}/vulkan-headers/include" -DRIGMESH_BUILD_TESTS=OFF
+          cmake --build native/vulkan_icd/build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rigmesh-vgpu-icd-windows-x86_64
+          path: native/vulkan_icd/build/Release/rigmesh_vgpu_icd.dll
+          if-no-files-found: error
 
   release:
-    needs: verify
+    needs: [verify, build-windows-icd]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -81,6 +100,11 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rigmesh-vgpu-icd-windows-x86_64
+          path: win-icd
 
       - name: Calculate next SemVer release
         id: semver
@@ -172,6 +196,7 @@ jobs:
           ARCHIVE="${REPO_NAME}-${NEXT_TAG}.tar.gz"
           git archive --format=tar.gz --prefix="${REPO_NAME}-${NEXT_TAG}/" -o "release-dist/${ARCHIVE}" HEAD
           cp native/vulkan_icd/build/librigmesh_vgpu_icd.so "release-dist/librigmesh_vgpu_icd-${NEXT_TAG}-linux-x86_64.so"
+          cp win-icd/rigmesh_vgpu_icd.dll "release-dist/rigmesh_vgpu_icd-${NEXT_TAG}-windows-x86_64.dll"
 
           python3 - <<'PY'
           import datetime
@@ -209,7 +234,7 @@ jobs:
 
           (
             cd release-dist
-            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" "librigmesh_vgpu_icd-${NEXT_TAG}-linux-x86_64.so" release-manifest.json > SHA256SUMS.txt
+            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" "librigmesh_vgpu_icd-${NEXT_TAG}-linux-x86_64.so" "rigmesh_vgpu_icd-${NEXT_TAG}-windows-x86_64.dll" release-manifest.json > SHA256SUMS.txt
           )
 
           gh release create "${NEXT_TAG}" release-dist/* \

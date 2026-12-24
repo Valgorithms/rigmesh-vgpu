@@ -268,4 +268,186 @@ final class VgpuTest extends TestCase
         self::assertSame('peer-phone:adreno.0', $replies[3]->header['migration']['to_backend_key']);
         self::assertTrue($replies[3]->header['migration']['switched_without_restart']);
     }
+
+    public function testIcdBridgeServerSupportsIdempotentOpenSessionAndPollSwitch(): void
+    {
+        $log = [];
+        $pool = $this->makePool($log);
+        $loop = new StreamSelectLoop();
+        $codec = new FrameCodec();
+        $token = 'test-poll-token';
+
+        $server = new IcdBridgeServer($pool, $token, $loop, $codec);
+        $address = $server->listen('127.0.0.1:0');
+        $connector = new Connector(['dns' => false, 'timeout' => 2.0], $loop);
+
+        $replies = [];
+        $timer = $loop->addTimer(2.0, static function () use ($server, $loop): void {
+            $server->close();
+            $loop->stop();
+        });
+        $connector->connect($address)->then(function (ConnectionInterface $conn) use ($codec, $token, $pool, $server, $loop, $timer, &$replies): void {
+            $buf = '';
+            $switched = false;
+            $conn->on('data', function (string $chunk) use ($codec, $token, $pool, $conn, $server, $loop, $timer, &$buf, &$replies, &$switched): void {
+                $buf .= $chunk;
+                foreach ($codec->drain($buf) as $frame) {
+                    $replies[] = $frame;
+                }
+                if (!$switched && count($replies) === 2) {
+                    $switched = true;
+                    $pool->switchBackendLive('icd-auto', 'peer-phone:adreno.0', 'coordinator_choice');
+                    $conn->write($codec->encode(new Frame(['op' => 'poll_switch', 'token' => $token, 'session_id' => 'icd-auto'])));
+                    $conn->write($codec->encode(new Frame(['op' => 'open_session', 'token' => $token, 'session_id' => 'icd-auto', 'application_id' => 'vk-app'])));
+                }
+                if (count($replies) === 4) {
+                    $loop->cancelTimer($timer);
+                    $conn->close();
+                    $server->close();
+                    $loop->stop();
+                }
+            });
+
+            // poll_switch auto-opens session when absent
+            $conn->write($codec->encode(new Frame(['op' => 'poll_switch', 'token' => $token, 'session_id' => 'icd-auto'])));
+            // open_session is idempotent
+            $conn->write($codec->encode(new Frame(['op' => 'open_session', 'token' => $token, 'session_id' => 'icd-auto', 'application_id' => 'vk-app'])));
+        });
+
+        $loop->run();
+
+        self::assertCount(4, $replies);
+        self::assertSame('local:dgpu.0', $replies[0]->header['active_backend_key']);
+        self::assertSame(0, $replies[0]->header['switch_count']);
+        self::assertSame('local:dgpu.0', $replies[1]->header['session']['active_backend_key']);
+        self::assertSame('peer-phone:adreno.0', $replies[2]->header['active_backend_key']);
+        self::assertSame(1, $replies[2]->header['switch_count']);
+        self::assertSame('peer-phone:adreno.0', $replies[3]->header['session']['active_backend_key']);
+        self::assertSame(1, $replies[3]->header['session']['switch_count']);
+    }
+
+    public function testRemotePeerExecutorDispatchesRm01AndFallsBackOnError(): void
+    {
+        $seen = [];
+        $executor = new \Valgorithms\Rigmesh\Vgpu\RemotePeerExecutor(
+            static function (Frame $frame) use (&$seen): Frame {
+                $seen[] = $frame;
+                if (($frame->header['op'] ?? '') === 'sync_resource') {
+                    return new Frame(['ok' => true], 'synced');
+                }
+                if ($frame->payload === 'boom') {
+                    return new Frame(['ok' => false, 'error' => 'guardrail_blocked', 'reason' => 'thermal_limit']);
+                }
+
+                return new Frame(['ok' => true], strtoupper($frame->payload));
+            },
+            defaultComputeMode: 'uppercase',
+        );
+
+        $pool = new VirtualGpuPool(
+            poolId: 'pool-rm01',
+            displayName: 'Rigmesh Virtual Pooled GPU',
+            members: [
+                new PoolMember(
+                    backendKey: 'local:dgpu.0',
+                    device: new DeviceInfo('dgpu.0', DeviceKind::Dgpu, 'Local dGPU', 'vulkan', 'Generic', null, 8_589_934_592, Provenance::Simulated, OsEnvironment::LinuxNative),
+                    isLocal: true,
+                    executor: static fn (string $op, string $p): string => 'local:' . $p,
+                ),
+                new PoolMember(
+                    backendKey: 'peer-android:gpu.0',
+                    device: new DeviceInfo('gpu.0', DeviceKind::Dgpu, 'Android GPU', 'android-vulkan', 'Qualcomm', null, 4_294_967_296, Provenance::Simulated, OsEnvironment::Android),
+                    peerId: 'peer-android',
+                    isLocal: false,
+                    executor: $executor,
+                ),
+            ],
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+        );
+
+        $sess = $pool->openSession('rm01-app', false, 'sess-rm01');
+        $pool->allocateResource($sess->sessionId, 'buf-0', 'buffer', 'weights');
+        $pool->switchBackendLive($sess->sessionId, 'peer-android:gpu.0', 'offload');
+
+        $spec = new WorkloadSpec('compute_frame', '1.0', 'bytes', 'bytes', maxP95Ms: 50.0, maxMissRate: 0.05);
+        $localM = new CandidateMetrics('dgpu.0', sampleCount: 5, computeP50Ms: 20.0, computeP95Ms: 22.0, provenance: Provenance::Simulated);
+        $remoteM = new CandidateMetrics('gpu.0', 'peer-android', true, sampleCount: 5, wireRttP50Ms: 1.0, wireRttP95Ms: 1.5, computeP50Ms: 5.0, computeP95Ms: 6.0, provenance: Provenance::Simulated);
+
+        $ok = $pool->submitFrame($sess->sessionId, $spec, $localM, ['peer-android:gpu.0' => $remoteM], 1.0, 'hello');
+        self::assertSame('peer-android:gpu.0', $ok['backend_key']);
+        self::assertSame('HELLO', $ok['output']);
+        self::assertSame(2, $executor->callCount());
+        self::assertSame('sync_resource', $seen[0]->header['op']);
+        self::assertSame('buf-0', $seen[0]->header['handle_id']);
+        self::assertSame('compute', $seen[1]->header['op']);
+        self::assertSame('uppercase', $seen[1]->header['mode']);
+
+        $fb = $pool->submitFrame($sess->sessionId, $spec, $localM, ['peer-android:gpu.0' => $remoteM], 2.0, 'boom');
+        self::assertSame('local:dgpu.0', $fb['backend_key']);
+        self::assertSame('local:boom', $fb['output']);
+        self::assertSame('runtime_failure_instant_fallback', $fb['migration']?->reason);
+    }
+
+    public function testLiveNativeVulkanIcdPollsPhpBridgeForCoordinatorSwitch(): void
+    {
+        $buildDir = dirname(__DIR__) . '/native/vulkan_icd/build';
+        $bin = $buildDir . '/test_icd_loader' . (PHP_OS_FAMILY === 'Windows' ? '.exe' : '');
+        $manifest = $buildDir . '/rigmesh_vgpu_icd.json';
+        if (!is_file($bin) || !is_file($manifest)) {
+            self::markTestSkipped('Native Vulkan ICD build artifacts not found.');
+        }
+
+        $log = [];
+        $pool = $this->makePool($log);
+        $sess = $pool->openSession('vk-bridge-live', false, 'sess-bridge-live');
+        $pool->switchBackendLive($sess->sessionId, 'peer-phone:adreno.0', 'coordinator_live_push');
+
+        $loop = new StreamSelectLoop();
+        $token = 'live-bridge-token';
+        $server = new IcdBridgeServer($pool, $token, $loop);
+        $addr = str_replace('tcp://', '', $server->listen('127.0.0.1:0'));
+
+        $env = array_merge($_ENV, getenv() ?: [], [
+            'VK_ICD_FILENAMES' => $manifest,
+            'RIGMESH_VGPU_MEMORY_MB' => '12288',
+            'RIGMESH_VGPU_BRIDGE_ADDR' => $addr,
+            'RIGMESH_VGPU_TOKEN' => $token,
+            'RIGMESH_VGPU_SESSION_ID' => 'sess-bridge-live',
+        ]);
+
+        $pipes = [];
+        $proc = proc_open([$bin, '--bridge-poll'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $buildDir, $env, ['bypass_shell' => true]);
+        self::assertIsResource($proc);
+        fclose($pipes[0]);
+
+        $exitCode = -1;
+        $timer = $loop->addPeriodicTimer(0.02, static function () use ($proc, &$exitCode, $server, $loop): void {
+            $status = proc_get_status($proc);
+            if (!$status['running']) {
+                $exitCode = $status['exitcode'];
+                $server->close();
+                $loop->stop();
+            }
+        });
+        $timeoutTimer = $loop->addTimer(5.0, static function () use ($proc, $timer, $server, $loop): void {
+            $loop->cancelTimer($timer);
+            proc_terminate($proc);
+            $server->close();
+            $loop->stop();
+        });
+        $loop->run();
+        $loop->cancelTimer($timer);
+        $loop->cancelTimer($timeoutTimer);
+
+        $stdout = (string) stream_get_contents($pipes[1]);
+        $stderr = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $closeCode = proc_close($proc);
+        $finalExit = $exitCode >= 0 ? $exitCode : $closeCode;
+
+        self::assertSame(0, $finalExit, "test_icd_loader --bridge-poll failed: {$stderr}");
+        self::assertStringContainsString('BRIDGE_POLL active=peer-phone:adreno.0 switches=1 frames=1 no_restart=1', $stdout);
+    }
 }

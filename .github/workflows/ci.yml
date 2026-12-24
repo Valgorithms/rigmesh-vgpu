@@ -56,7 +56,65 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev
+      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev mesa-vulkan-drivers
       - run: cmake -S native/vulkan_icd -B native/vulkan_icd/build
       - run: cmake --build native/vulkan_icd/build
-      - run: ctest --test-dir native/vulkan_icd/build --output-on-failure
+      - run: ctest --test-dir native/vulkan_icd/build --output-on-failure -V
+
+  vulkan-icd-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Khronos Vulkan Headers
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
+      - name: Build rigmesh_vgpu_icd.dll
+        shell: pwsh
+        run: |
+          cmake -S native/vulkan_icd -B native/vulkan_icd/build -DVULKAN_HEADERS_DIR="${PWD}/vulkan-headers/include" -DRIGMESH_BUILD_TESTS=OFF
+          cmake --build native/vulkan_icd/build --config Release
+          if (-not (Test-Path "native/vulkan_icd/build/Release/rigmesh_vgpu_icd.dll")) {
+            throw "Expected rigmesh_vgpu_icd.dll was not produced."
+          }
+      - name: Verify Windows ICD DLL exports and negotiation
+        shell: pwsh
+        run: |
+          @'
+          import ctypes
+          from pathlib import Path
+
+          dll_path = Path("native/vulkan_icd/build/Release/rigmesh_vgpu_icd.dll").resolve()
+          icd = ctypes.WinDLL(str(dll_path))
+
+          negotiate = icd.vk_icdNegotiateLoaderICDInterfaceVersion
+          negotiate.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+          negotiate.restype = ctypes.c_int32
+          ver = ctypes.c_uint32(7)
+          rc = negotiate(ctypes.byref(ver))
+          assert rc == 0 and ver.value == 5, f"Unexpected negotiate result: rc={rc}, ver={ver.value}"
+
+          get_ipa = icd.vk_icdGetInstanceProcAddr
+          get_ipa.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+          get_ipa.restype = ctypes.c_void_p
+          for sym in (
+              b"vkCreateInstance",
+              b"vkEnumeratePhysicalDevices",
+              b"vkRigmeshSwitchBackendEXT",
+              b"vkRigmeshGetBackendMetricsEXT",
+          ):
+              ptr = get_ipa(None, sym)
+              assert ptr, f"Missing instance proc: {sym.decode()}"
+
+          get_pdpa = icd.vk_icdGetPhysicalDeviceProcAddr
+          get_pdpa.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+          get_pdpa.restype = ctypes.c_void_p
+          pd_ptr = get_pdpa(None, b"vkGetPhysicalDeviceProperties")
+          assert pd_ptr, "Missing physical device proc: vkGetPhysicalDeviceProperties"
+
+          print(f"WIN_ICD_OK version={ver.value} dll={dll_path.name}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows ICD DLL smoke check failed with exit code $LASTEXITCODE."
+          }

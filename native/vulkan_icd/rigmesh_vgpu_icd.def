@@ -1,0 +1,5 @@
+LIBRARY rigmesh_vgpu_icd
+EXPORTS
+    vk_icdNegotiateLoaderICDInterfaceVersion
+    vk_icdGetInstanceProcAddr
+    vk_icdGetPhysicalDeviceProcAddr
