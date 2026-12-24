@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define VK_NO_PROTOTYPES
 #include <vulkan/vk_icd.h>
 #include <vulkan/vulkan.h>
 
@@ -15,7 +16,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#define RIGMESH_EXPORT __declspec(dllexport)
+#define RIGMESH_EXPORT
 typedef HMODULE RigmeshLibHandle;
 static RigmeshLibHandle rigmesh_dlopen(const char *path) { return LoadLibraryA(path); }
 static void rigmesh_dlclose(RigmeshLibHandle h) { if (h != NULL) FreeLibrary(h); }
