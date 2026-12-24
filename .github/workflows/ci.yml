@@ -56,7 +56,25 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev
+      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev mesa-vulkan-drivers
       - run: cmake -S native/vulkan_icd -B native/vulkan_icd/build
       - run: cmake --build native/vulkan_icd/build
-      - run: ctest --test-dir native/vulkan_icd/build --output-on-failure
+      - run: ctest --test-dir native/vulkan_icd/build --output-on-failure -V
+
+  vulkan-icd-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Khronos Vulkan Headers
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
+      - name: Build rigmesh_vgpu_icd.dll
+        shell: pwsh
+        run: |
+          cmake -S native/vulkan_icd -B native/vulkan_icd/build -DVULKAN_HEADERS_DIR="${PWD}/vulkan-headers/include" -DRIGMESH_BUILD_TESTS=OFF
+          cmake --build native/vulkan_icd/build --config Release
+          if (-not (Test-Path "native/vulkan_icd/build/Release/rigmesh_vgpu_icd.dll")) {
+            throw "Expected rigmesh_vgpu_icd.dll was not produced."
+          }

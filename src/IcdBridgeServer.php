@@ -9,12 +9,14 @@ use React\EventLoop\LoopInterface;
 use React\Socket\ConnectionInterface;
 use React\Socket\SocketServer;
 use Throwable;
+use Valgorithms\Rigmesh\Protocol\Dto\VirtualGpuSessionState;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
 
 /**
  * Authenticated loopback TCP (127.0.0.1) RM01 bridge so the native C11 Vulkan ICD proxy
- * can query pool state, open sessions, and record/trigger live GPU switches identically on Windows & Linux.
+ * can query pool state, open sessions, poll pending switches, and record/trigger live GPU
+ * switches identically on Windows & Linux.
  */
 final class IcdBridgeServer
 {
@@ -98,12 +100,23 @@ final class IcdBridgeServer
                 ]),
                 'open_session' => new Frame([
                     'ok' => true,
-                    'session' => $this->pool->openSession(
+                    'session' => $this->getOrCreateSession(
+                        sessionId: isset($frame->header['session_id']) ? (string) $frame->header['session_id'] : null,
                         applicationId: (string) ($frame->header['application_id'] ?? 'vulkan-app'),
                         antiCheatProtected: (bool) ($frame->header['anti_cheat_protected'] ?? false),
-                        sessionId: isset($frame->header['session_id']) ? (string) $frame->header['session_id'] : null,
                     )->toArray(),
                 ]),
+                'poll_switch' => (function () use ($frame): Frame {
+                    $sid = (string) ($frame->header['session_id'] ?? 'icd-default');
+                    $state = $this->getOrCreateSession($sid, 'vulkan-icd', false);
+
+                    return new Frame([
+                        'ok' => true,
+                        'session_id' => $state->sessionId,
+                        'active_backend_key' => $state->activeBackendKey,
+                        'switch_count' => $state->switchCount,
+                    ]);
+                })(),
                 'switch_backend' => new Frame([
                     'ok' => true,
                     'migration' => $this->pool->switchBackendLive(
@@ -118,5 +131,18 @@ final class IcdBridgeServer
         } catch (Throwable $e) {
             return new Frame(['ok' => false, 'error' => $e->getMessage()]);
         }
+    }
+
+    private function getOrCreateSession(?string $sessionId, string $applicationId, bool $antiCheatProtected): VirtualGpuSessionState
+    {
+        if ($sessionId !== null && $sessionId !== '') {
+            try {
+                return $this->pool->session($sessionId);
+            } catch (Throwable) {
+                return $this->pool->openSession($applicationId, $antiCheatProtected, $sessionId);
+            }
+        }
+
+        return $this->pool->openSession($applicationId, $antiCheatProtected, null);
     }
 }
