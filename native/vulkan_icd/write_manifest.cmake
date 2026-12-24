@@ -1,0 +1,3 @@
+file(READ "${INPUT}" CONTENT)
+string(REPLACE "__LIB_PATH__" "${LIB_PATH}" CONTENT "${CONTENT}")
+file(WRITE "${OUTPUT}" "${CONTENT}")

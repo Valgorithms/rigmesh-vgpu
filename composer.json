@@ -1,0 +1,53 @@
+{
+    "name": "valgorithms/rigmesh-vgpu",
+    "description": "Virtual Pooled GPU coordinator, live frame-boundary backend switching, native Vulkan ICD proxy, and anti-cheat remote-stream fallback planner for rigmesh.",
+    "type": "library",
+    "license": "MIT",
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-protocol.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-hardware.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-placement.git"
+        }
+    ],
+    "require": {
+        "php": "^8.6",
+        "react/event-loop": "^1.5",
+        "react/promise": "^3.2",
+        "react/socket": "^1.16",
+        "valgorithms/rigmesh-hardware": "dev-master",
+        "valgorithms/rigmesh-placement": "dev-master",
+        "valgorithms/rigmesh-protocol": "dev-master"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12.0 || ^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Vgpu\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Vgpu\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/rigmesh-vgpu"
+    ],
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}

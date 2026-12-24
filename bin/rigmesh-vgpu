@@ -1,0 +1,84 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+
+use React\EventLoop\Loop;
+use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
+use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Vgpu\IcdBridgeServer;
+use Valgorithms\Rigmesh\Vgpu\PoolMember;
+use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
+
+$pool = new VirtualGpuPool(
+    poolId: 'pool-local-demo',
+    displayName: 'Rigmesh Virtual Pooled GPU',
+    members: [
+        new PoolMember(
+            backendKey: 'local:dgpu.0',
+            device: new DeviceInfo('dgpu.0', DeviceKind::Dgpu, 'Local dGPU (Simulated)', 'vulkan', 'Generic', null, 8_589_934_592, Provenance::Simulated, OsEnvironment::LinuxNative),
+            peerId: null,
+            healthy: true,
+            weight: 2.0,
+            isLocal: true,
+        ),
+        new PoolMember(
+            backendKey: 'peer-phone:adreno.0',
+            device: new DeviceInfo('adreno.0', DeviceKind::Dgpu, 'Android Adreno GPU (Simulated)', 'android-vulkan', 'Qualcomm', null, 4_294_967_296, Provenance::Simulated, OsEnvironment::Android),
+            peerId: 'peer-phone',
+            healthy: true,
+            weight: 1.0,
+            isLocal: false,
+        ),
+    ],
+    osEnv: OsEnvironment::LinuxNative,
+    provenance: Provenance::Simulated,
+);
+
+$cmd = $argv[1] ?? 'descriptor';
+
+if ($cmd === 'demo-live-switch') {
+    $session = $pool->openSession('demo-vulkan-app');
+    $pool->allocateResource($session->sessionId, 'buf-0', 'buffer', 'demo-vertex-data');
+    $event = $pool->switchBackendLive($session->sessionId, 'peer-phone:adreno.0', 'demo_hot_switch');
+    echo json_encode([
+        'pool' => $pool->descriptor()->toArray(),
+        'migration' => $event->toArray(),
+        'session' => $pool->session($session->sessionId)->toArray(),
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+if ($cmd === 'bridge-server') {
+    $token = (string) (getenv('RIGMESH_VGPU_TOKEN') ?: '');
+    if ($token === '') {
+        fwrite(STDERR, "RIGMESH_VGPU_TOKEN is required for bridge-server.\n");
+        exit(2);
+    }
+    $port = 0;
+    foreach (array_slice($argv, 2) as $i => $arg) {
+        if ($arg === '--port' && isset($argv[$i + 3])) {
+            $port = (int) $argv[$i + 3];
+        } elseif (str_starts_with($arg, '--port=')) {
+            $port = (int) substr($arg, 7);
+        }
+    }
+
+    $bridge = new IcdBridgeServer($pool, $token);
+    $addr = $bridge->listen("127.0.0.1:{$port}");
+    echo "READY {$addr}\n";
+    fflush(STDOUT);
+    Loop::run();
+    exit(0);
+}
+
+echo json_encode($pool->descriptor()->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
