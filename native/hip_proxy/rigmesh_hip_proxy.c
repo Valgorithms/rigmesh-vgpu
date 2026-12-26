@@ -4,14 +4,14 @@
 #define _CRT_SECURE_NO_WARNINGS 1
 #endif
 
-#include "rigmesh_hip_min.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -31,6 +31,8 @@ typedef int rigmesh_sock_t;
 typedef void *RigmeshLibHandle;
 static RigmeshLibHandle rigmesh_dlopen(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
 #endif
+
+#include "rigmesh_hip_min.h"
 
 #define RIGMESH_HIP_MAX_BATCH_COMMANDS 256
 #define RIGMESH_HIP_MAX_BATCH_BYTES (8U * 1024U * 1024U)
