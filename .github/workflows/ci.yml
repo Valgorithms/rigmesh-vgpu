@@ -118,3 +118,106 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Windows ICD DLL smoke check failed with exit code $LASTEXITCODE."
           }
+
+  compute-proxies-ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y cmake ocl-icd-opencl-dev opencl-headers
+      - name: Build and test OpenCL ICD
+        run: |
+          cmake -S native/opencl_icd -B native/opencl_icd/build
+          cmake --build native/opencl_icd/build
+          ctest --test-dir native/opencl_icd/build --output-on-failure -V
+      - name: Build and test CUDA Driver proxy
+        run: |
+          cmake -S native/cuda_proxy -B native/cuda_proxy/build
+          cmake --build native/cuda_proxy/build
+          ctest --test-dir native/cuda_proxy/build --output-on-failure -V
+      - name: Build and test AMD HIP proxy
+        run: |
+          cmake -S native/hip_proxy -B native/hip_proxy/build
+          cmake --build native/hip_proxy/build
+          ctest --test-dir native/hip_proxy/build --output-on-failure -V
+
+  compute-proxies-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Khronos OpenCL Headers and ICD Loader Headers
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v2024.05.08 https://github.com/KhronosGroup/OpenCL-Headers.git opencl-headers
+          git clone --depth 1 --branch v2024.05.08 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git opencl-icd-loader
+      - name: Build OpenCL ICD DLL
+        shell: pwsh
+        run: |
+          cmake -S native/opencl_icd -B native/opencl_icd/build -DOPENCL_HEADERS_DIR="${PWD}/opencl-headers" -DOPENCL_ICD_HEADERS_DIR="${PWD}/opencl-icd-loader/inc" -DRIGMESH_BUILD_TESTS=OFF
+          cmake --build native/opencl_icd/build --config Release
+          if (-not (Test-Path "native/opencl_icd/build/Release/rigmesh_vgpu_opencl_icd.dll")) {
+            throw "Expected rigmesh_vgpu_opencl_icd.dll was not produced."
+          }
+      - name: Build and test CUDA Driver proxy DLL
+        shell: pwsh
+        run: |
+          cmake -S native/cuda_proxy -B native/cuda_proxy/build
+          cmake --build native/cuda_proxy/build --config Release
+          ctest --test-dir native/cuda_proxy/build -C Release --output-on-failure -V
+      - name: Build and test AMD HIP proxy DLL
+        shell: pwsh
+        run: |
+          cmake -S native/hip_proxy -B native/hip_proxy/build
+          cmake --build native/hip_proxy/build --config Release
+          ctest --test-dir native/hip_proxy/build -C Release --output-on-failure -V
+      - name: Verify Windows compute proxy DLL exports
+        shell: pwsh
+        run: |
+          @'
+          import ctypes
+          from pathlib import Path
+
+          cl_dll = Path("native/opencl_icd/build/Release/rigmesh_vgpu_opencl_icd.dll").resolve()
+          cl = ctypes.WinDLL(str(cl_dll))
+          nplat = ctypes.c_uint32(0)
+          cl.clIcdGetPlatformIDsKHR.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+          cl.clIcdGetPlatformIDsKHR.restype = ctypes.c_int32
+          assert cl.clIcdGetPlatformIDsKHR(0, None, ctypes.byref(nplat)) == 0 and nplat.value == 1
+
+          cl.clGetExtensionFunctionAddress.argtypes = [ctypes.c_char_p]
+          cl.clGetExtensionFunctionAddress.restype = ctypes.c_void_p
+          for sym in (b"clRigmeshGetPoolStatusEXT", b"clRigmeshSwitchBackendEXT", b"clRigmeshGetQueueMetricsEXT"):
+              assert cl.clGetExtensionFunctionAddress(sym), f"Missing OpenCL EXT symbol: {sym.decode()}"
+
+          cu_dll = Path("native/cuda_proxy/build/Release/rigmesh_vgpu_cuda.dll").resolve()
+          cu = ctypes.WinDLL(str(cu_dll))
+          cu.cuInit.argtypes = [ctypes.c_uint32]
+          cu.cuInit.restype = ctypes.c_int32
+          assert cu.cuInit(0) == 0
+          cu_cnt = ctypes.c_int32(0)
+          cu.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int32)]
+          cu.cuDeviceGetCount.restype = ctypes.c_int32
+          assert cu.cuDeviceGetCount(ctypes.byref(cu_cnt)) == 0 and cu_cnt.value == 1
+          pfn = ctypes.c_void_p()
+          qres = ctypes.c_int32(-1)
+          cu.cuGetProcAddress_v2.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_int32, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32)]
+          cu.cuGetProcAddress_v2.restype = ctypes.c_int32
+          assert cu.cuGetProcAddress_v2(b"cuLaunchKernel", ctypes.byref(pfn), 12040, 0, ctypes.byref(qres)) == 0
+          assert pfn.value and qres.value == 0
+
+          hip_dll = Path("native/hip_proxy/build/Release/rigmesh_vgpu_hip.dll").resolve()
+          hip = ctypes.WinDLL(str(hip_dll))
+          hip.hipInit.argtypes = [ctypes.c_uint32]
+          hip.hipInit.restype = ctypes.c_int32
+          assert hip.hipInit(0) == 0
+          hip_cnt = ctypes.c_int32(0)
+          hip.hipGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int32)]
+          hip.hipGetDeviceCount.restype = ctypes.c_int32
+          assert hip.hipGetDeviceCount(ctypes.byref(hip_cnt)) == 0 and hip_cnt.value == 1
+
+          print(f"WIN_COMPUTE_PROXIES_OK cl={cl_dll.name} cu={cu_dll.name} hip={hip_dll.name}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows compute proxy DLL smoke check failed with exit code $LASTEXITCODE."
+          }

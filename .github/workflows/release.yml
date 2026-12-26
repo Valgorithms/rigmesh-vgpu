@@ -61,28 +61,46 @@ jobs:
           '
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
-      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev mesa-vulkan-drivers
+      - run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev mesa-vulkan-drivers ocl-icd-opencl-dev opencl-headers
       - run: cmake -S native/vulkan_icd -B native/vulkan_icd/build
       - run: cmake --build native/vulkan_icd/build
       - run: ctest --test-dir native/vulkan_icd/build --output-on-failure -V
+      - run: cmake -S native/opencl_icd -B native/opencl_icd/build && cmake --build native/opencl_icd/build && ctest --test-dir native/opencl_icd/build --output-on-failure -V
+      - run: cmake -S native/cuda_proxy -B native/cuda_proxy/build && cmake --build native/cuda_proxy/build && ctest --test-dir native/cuda_proxy/build --output-on-failure -V
+      - run: cmake -S native/hip_proxy -B native/hip_proxy/build && cmake --build native/hip_proxy/build && ctest --test-dir native/hip_proxy/build --output-on-failure -V
 
   build-windows-icd:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - name: Fetch Khronos Vulkan Headers
+      - name: Fetch Khronos Vulkan and OpenCL Headers
         shell: pwsh
-        run: git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
-      - name: Build rigmesh_vgpu_icd.dll
+        run: |
+          git clone --depth 1 --branch v1.3.275 https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
+          git clone --depth 1 --branch v2024.05.08 https://github.com/KhronosGroup/OpenCL-Headers.git opencl-headers
+          git clone --depth 1 --branch v2024.05.08 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git opencl-icd-loader
+      - name: Build Windows ICD and Compute Proxy DLLs
         shell: pwsh
         run: |
           cmake -S native/vulkan_icd -B native/vulkan_icd/build -DVULKAN_HEADERS_DIR="${PWD}/vulkan-headers/include" -DRIGMESH_BUILD_TESTS=OFF
           cmake --build native/vulkan_icd/build --config Release
+          cmake -S native/opencl_icd -B native/opencl_icd/build -DOPENCL_HEADERS_DIR="${PWD}/opencl-headers" -DOPENCL_ICD_HEADERS_DIR="${PWD}/opencl-icd-loader/inc" -DRIGMESH_BUILD_TESTS=OFF
+          cmake --build native/opencl_icd/build --config Release
+          cmake -S native/cuda_proxy -B native/cuda_proxy/build
+          cmake --build native/cuda_proxy/build --config Release
+          ctest --test-dir native/cuda_proxy/build -C Release --output-on-failure -V
+          cmake -S native/hip_proxy -B native/hip_proxy/build
+          cmake --build native/hip_proxy/build --config Release
+          ctest --test-dir native/hip_proxy/build -C Release --output-on-failure -V
       - uses: actions/upload-artifact@v4
         with:
           name: rigmesh-vgpu-icd-windows-x86_64
-          path: native/vulkan_icd/build/Release/rigmesh_vgpu_icd.dll
+          path: |
+            native/vulkan_icd/build/Release/rigmesh_vgpu_icd.dll
+            native/opencl_icd/build/Release/rigmesh_vgpu_opencl_icd.dll
+            native/cuda_proxy/build/Release/rigmesh_vgpu_cuda.dll
+            native/hip_proxy/build/Release/rigmesh_vgpu_hip.dll
           if-no-files-found: error
 
   release:
@@ -187,16 +205,28 @@ jobs:
             exit 0
           fi
 
-          sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev
+          sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev ocl-icd-opencl-dev opencl-headers
           cmake -S native/vulkan_icd -B native/vulkan_icd/build
           cmake --build native/vulkan_icd/build
+          cmake -S native/opencl_icd -B native/opencl_icd/build
+          cmake --build native/opencl_icd/build
+          cmake -S native/cuda_proxy -B native/cuda_proxy/build
+          cmake --build native/cuda_proxy/build
+          cmake -S native/hip_proxy -B native/hip_proxy/build
+          cmake --build native/hip_proxy/build
 
           rm -rf release-dist
           mkdir -p release-dist
           ARCHIVE="${REPO_NAME}-${NEXT_TAG}.tar.gz"
           git archive --format=tar.gz --prefix="${REPO_NAME}-${NEXT_TAG}/" -o "release-dist/${ARCHIVE}" HEAD
           cp native/vulkan_icd/build/librigmesh_vgpu_icd.so "release-dist/librigmesh_vgpu_icd-${NEXT_TAG}-linux-x86_64.so"
+          cp native/opencl_icd/build/librigmesh_vgpu_opencl_icd.so "release-dist/librigmesh_vgpu_opencl_icd-${NEXT_TAG}-linux-x86_64.so"
+          cp native/cuda_proxy/build/librigmesh_vgpu_cuda.so "release-dist/librigmesh_vgpu_cuda-${NEXT_TAG}-linux-x86_64.so"
+          cp native/hip_proxy/build/librigmesh_vgpu_hip.so "release-dist/librigmesh_vgpu_hip-${NEXT_TAG}-linux-x86_64.so"
           cp win-icd/rigmesh_vgpu_icd.dll "release-dist/rigmesh_vgpu_icd-${NEXT_TAG}-windows-x86_64.dll"
+          cp win-icd/rigmesh_vgpu_opencl_icd.dll "release-dist/rigmesh_vgpu_opencl_icd-${NEXT_TAG}-windows-x86_64.dll"
+          cp win-icd/rigmesh_vgpu_cuda.dll "release-dist/rigmesh_vgpu_cuda-${NEXT_TAG}-windows-x86_64.dll"
+          cp win-icd/rigmesh_vgpu_hip.dll "release-dist/rigmesh_vgpu_hip-${NEXT_TAG}-windows-x86_64.dll"
 
           python3 - <<'PY'
           import datetime
@@ -234,7 +264,16 @@ jobs:
 
           (
             cd release-dist
-            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" "librigmesh_vgpu_icd-${NEXT_TAG}-linux-x86_64.so" "rigmesh_vgpu_icd-${NEXT_TAG}-windows-x86_64.dll" release-manifest.json > SHA256SUMS.txt
+            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" \
+              "librigmesh_vgpu_icd-${NEXT_TAG}-linux-x86_64.so" \
+              "librigmesh_vgpu_opencl_icd-${NEXT_TAG}-linux-x86_64.so" \
+              "librigmesh_vgpu_cuda-${NEXT_TAG}-linux-x86_64.so" \
+              "librigmesh_vgpu_hip-${NEXT_TAG}-linux-x86_64.so" \
+              "rigmesh_vgpu_icd-${NEXT_TAG}-windows-x86_64.dll" \
+              "rigmesh_vgpu_opencl_icd-${NEXT_TAG}-windows-x86_64.dll" \
+              "rigmesh_vgpu_cuda-${NEXT_TAG}-windows-x86_64.dll" \
+              "rigmesh_vgpu_hip-${NEXT_TAG}-windows-x86_64.dll" \
+              release-manifest.json > SHA256SUMS.txt
           )
 
           gh release create "${NEXT_TAG}" release-dist/* \
