@@ -61,8 +61,10 @@ final class IcdBridgeServer
     private function handleConnection(ConnectionInterface $conn): void
     {
         $buffer = '';
+        /** @var array<string, true> $connectionSessions */
+        $connectionSessions = [];
 
-        $conn->on('data', function (string $chunk) use ($conn, &$buffer): void {
+        $conn->on('data', function (string $chunk) use ($conn, &$buffer, &$connectionSessions): void {
             $buffer .= $chunk;
             try {
                 $frames = $this->codec->drain($buffer);
@@ -74,17 +76,39 @@ final class IcdBridgeServer
 
             foreach ($frames as $frame) {
                 $reply = $this->handleFrame($frame);
+                $op = (string) ($frame->header['op'] ?? '');
+                if (($reply->header['ok'] ?? false) === true) {
+                    if ($op === 'close_session') {
+                        $closedSid = (string) ($frame->header['session_id'] ?? '');
+                        unset($connectionSessions[$closedSid]);
+                    } elseif ($op === 'open_session' && isset($reply->header['session']['session_id'])) {
+                        $connectionSessions[(string) $reply->header['session']['session_id']] = true;
+                    } elseif (isset($frame->header['session_id']) && (string) $frame->header['session_id'] !== '') {
+                        $connectionSessions[(string) $frame->header['session_id']] = true;
+                    }
+                }
                 $conn->write($this->codec->encode($reply));
-                if (($frame->header['op'] ?? '') === 'shutdown') {
+                if ($op === 'shutdown') {
                     $conn->end();
                     $this->close();
                     break;
                 }
             }
         });
+
+        $conn->on('close', function () use (&$connectionSessions): void {
+            foreach (array_keys($connectionSessions) as $sid) {
+                try {
+                    $this->pool->closeSession($sid);
+                } catch (Throwable) {
+                    // Already closed explicitly or session no longer active.
+                }
+            }
+            $connectionSessions = [];
+        });
     }
 
-    private function handleFrame(Frame $frame): Frame
+    public function handleFrame(Frame $frame): Frame
     {
         $token = (string) ($frame->header['token'] ?? '');
         if ($this->authToken === '' || !hash_equals($this->authToken, $token)) {
@@ -106,6 +130,86 @@ final class IcdBridgeServer
                         antiCheatProtected: (bool) ($frame->header['anti_cheat_protected'] ?? false),
                     )->toArray(),
                 ]),
+                'close_session' => (function () use ($frame): Frame {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    $this->pool->closeSession($sid);
+
+                    return new Frame([
+                        'ok' => true,
+                        'closed' => true,
+                        'session_id' => $sid,
+                    ]);
+                })(),
+                'allocate_resource' => (function () use ($frame): Frame {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    $handleId = (string) ($frame->header['handle_id'] ?? '');
+                    $kind = (string) ($frame->header['kind'] ?? 'buffer');
+                    $initialBytes = $frame->payload !== ''
+                        ? $frame->payload
+                        : str_repeat("\0", max(0, (int) ($frame->header['bytes'] ?? 0)));
+                    $res = $this->pool->allocateResource($sid, $handleId, $kind, $initialBytes);
+
+                    return new Frame([
+                        'ok' => true,
+                        'session_id' => $sid,
+                        'resource' => $res->toSummary(),
+                    ]);
+                })(),
+                'update_resource' => (function () use ($frame): Frame {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    $handleId = (string) ($frame->header['handle_id'] ?? '');
+                    $res = $this->pool->updateResource($sid, $handleId, $frame->payload);
+
+                    return new Frame([
+                        'ok' => true,
+                        'session_id' => $sid,
+                        'resource' => $res->toSummary(),
+                    ]);
+                })(),
+                'update_resource_range' => (function () use ($frame): Frame {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    $handleId = (string) ($frame->header['handle_id'] ?? '');
+                    $offset = (int) ($frame->header['offset'] ?? 0);
+                    $res = $this->pool->updateResourceRange($sid, $handleId, $offset, $frame->payload);
+
+                    return new Frame([
+                        'ok' => true,
+                        'session_id' => $sid,
+                        'resource' => $res->toSummary(),
+                    ]);
+                })(),
+                'release_resource' => (function () use ($frame): Frame {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    $handleId = (string) ($frame->header['handle_id'] ?? '');
+
+                    return new Frame([
+                        'ok' => true,
+                        'session_id' => $sid,
+                        'released' => $this->pool->releaseResource($sid, $handleId),
+                    ]);
+                })(),
+                'read_resource' => (function () use ($frame): Frame {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    $handleId = (string) ($frame->header['handle_id'] ?? '');
+                    $res = $this->pool->shadowResource($sid, $handleId);
+                    $offset = (int) ($frame->header['offset'] ?? 0);
+                    $size = isset($frame->header['size']) ? (int) $frame->header['size'] : ($res->bytes - $offset);
+                    if ($offset < 0 || $size < 0 || $offset + $size > $res->bytes) {
+                        throw new \InvalidArgumentException(
+                            "Read range [{$offset}, " . ($offset + $size) . ") out of bounds for '{$handleId}' of size {$res->bytes}."
+                        );
+                    }
+                    $slice = $size === 0 ? '' : substr($res->data, $offset, $size);
+
+                    return new Frame([
+                        'ok' => true,
+                        'session_id' => $sid,
+                        'handle_id' => $handleId,
+                        'offset' => $offset,
+                        'size' => strlen($slice),
+                    ], $slice);
+                })(),
+                'submit_batch' => $this->handleSubmitBatch($frame),
                 'poll_switch' => (function () use ($frame): Frame {
                     $sid = (string) ($frame->header['session_id'] ?? 'icd-default');
                     $state = $this->getOrCreateSession($sid, 'vulkan-icd', false);
@@ -131,6 +235,31 @@ final class IcdBridgeServer
         } catch (Throwable $e) {
             return new Frame(['ok' => false, 'error' => $e->getMessage()]);
         }
+    }
+
+    private function handleSubmitBatch(Frame $frame): Frame
+    {
+        $sid = (string) ($frame->header['session_id'] ?? '');
+        $queueId = (string) ($frame->header['queue_id'] ?? 'queue-0');
+        $proxyApi = (string) ($frame->header['proxy_api'] ?? 'opencl');
+        if (!in_array($proxyApi, ['opencl', 'cuda', 'hip', 'vulkan'], true)) {
+            throw new \InvalidArgumentException("Unsupported proxy_api '{$proxyApi}'.");
+        }
+        $commands = $frame->header['commands'] ?? [];
+        if (!is_array($commands)) {
+            throw new \InvalidArgumentException('submit_batch requires commands array.');
+        }
+
+        $result = $this->pool->executeComputeBatch($sid, array_values($commands), $frame->payload);
+        $replyPayload = (string) ($result['payload'] ?? '');
+        unset($result['payload']);
+
+        $result['queue_id'] = $queueId;
+        $result['proxy_api'] = $proxyApi;
+        $result['roundtrips'] = 1;
+        $result['batch_id'] = (string) ($frame->header['batch_id'] ?? ('batch-' . bin2hex(random_bytes(4))));
+
+        return new Frame($result, $replyPayload);
     }
 
     private function getOrCreateSession(?string $sessionId, string $applicationId, bool $antiCheatProtected): VirtualGpuSessionState

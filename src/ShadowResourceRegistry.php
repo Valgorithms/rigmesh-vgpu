@@ -54,6 +54,38 @@ final class ShadowResourceRegistry
         return $updated;
     }
 
+    public function updateRange(string $sessionId, string $handleId, int $offset, string $bytes): ShadowResource
+    {
+        $existing = $this->sessions[$sessionId][$handleId] ?? null;
+        if ($existing === null) {
+            throw new InvalidArgumentException("Unknown shadow resource '{$handleId}' in session '{$sessionId}'.");
+        }
+
+        $len = strlen($bytes);
+        if ($offset < 0 || $offset + $len > $existing->bytes) {
+            throw new InvalidArgumentException(
+                "Range [{$offset}, " . ($offset + $len) . ") out of bounds for resource '{$handleId}' of size {$existing->bytes}."
+            );
+        }
+
+        $newData = $len === 0
+            ? $existing->data
+            : (substr($existing->data, 0, $offset) . $bytes . substr($existing->data, $offset + $len));
+
+        $updated = new ShadowResource(
+            handleId: $existing->handleId,
+            kind: $existing->kind,
+            bytes: $existing->bytes,
+            sha256: hash('sha256', $newData),
+            dirty: true,
+            data: $newData,
+        );
+
+        $this->sessions[$sessionId][$handleId] = $updated;
+
+        return $updated;
+    }
+
     public function release(string $sessionId, string $handleId): bool
     {
         if (!isset($this->sessions[$sessionId][$handleId])) {

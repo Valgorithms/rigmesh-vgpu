@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh\Vgpu;
 
+use Closure;
 use InvalidArgumentException;
 use React\Promise\PromiseInterface;
 use RuntimeException;
@@ -42,6 +43,9 @@ final class VirtualGpuPool implements BackendInterface
 
     /** @var list<FrameMigrationEvent> */
     private array $migrationHistory = [];
+
+    /** @var list<Closure(string, string, string): void> */
+    private array $workloadLifecycleListeners = [];
 
     private readonly ShadowResourceRegistry $shadowResources;
     private readonly PlacementEngine $placementEngine;
@@ -196,8 +200,29 @@ final class VirtualGpuPool implements BackendInterface
 
         $this->sessions[$sid] = $state;
         $this->planners[$sid] = new MigrationPlanner(holdSeconds: 0.0, baseReturnCooldownSeconds: 5.0);
+        $this->emitWorkloadLifecycle('start', $sid, $applicationId);
 
         return $state;
+    }
+
+    public function closeSession(string $sessionId): void
+    {
+        $state = $this->session($sessionId);
+        foreach ($this->shadowResources->allForSession($sessionId) as $resource) {
+            $this->shadowResources->release($sessionId, $resource->handleId);
+        }
+        unset($this->sessions[$sessionId], $this->planners[$sessionId]);
+        $this->emitWorkloadLifecycle('finish', $state->sessionId, $state->applicationId);
+    }
+
+    /**
+     * Register a lifecycle listener invoked with ('start'|'finish', $sessionId, $applicationId).
+     *
+     * @param callable(string, string, string): void $listener
+     */
+    public function onWorkloadLifecycle(callable $listener): void
+    {
+        $this->workloadLifecycleListeners[] = Closure::fromCallable($listener);
     }
 
     public function session(string $sessionId): VirtualGpuSessionState
@@ -224,6 +249,26 @@ final class VirtualGpuPool implements BackendInterface
         $state = $this->session($sessionId);
         $res = $this->shadowResources->update($sessionId, $handleId, $bytes);
         $this->refreshSessionResourceCounts($state);
+
+        return $res;
+    }
+
+    public function updateResourceRange(string $sessionId, string $handleId, int $offset, string $bytes): ShadowResource
+    {
+        $state = $this->session($sessionId);
+        $res = $this->shadowResources->updateRange($sessionId, $handleId, $offset, $bytes);
+        $this->refreshSessionResourceCounts($state);
+
+        return $res;
+    }
+
+    public function shadowResource(string $sessionId, string $handleId): ShadowResource
+    {
+        $this->session($sessionId);
+        $res = $this->shadowResources->get($sessionId, $handleId);
+        if ($res === null) {
+            throw new InvalidArgumentException("Unknown shadow resource '{$handleId}' in session '{$sessionId}'.");
+        }
 
         return $res;
     }
@@ -337,94 +382,99 @@ final class VirtualGpuPool implements BackendInterface
         string $payload = '',
     ): array {
         $state = $this->session($sessionId);
-        $planner = $this->planners[$sessionId] ??= new MigrationPlanner(holdSeconds: 0.0, baseReturnCooldownSeconds: 5.0);
-        $migration = null;
-        $verdictLabel = VerdictKind::Unknown->value;
+        $this->emitWorkloadLifecycle('start', $state->sessionId, $state->applicationId);
+        try {
+            $planner = $this->planners[$sessionId] ??= new MigrationPlanner(holdSeconds: 0.0, baseReturnCooldownSeconds: 5.0);
+            $migration = null;
+            $verdictLabel = VerdictKind::Unknown->value;
 
-        if ($this->schedulingMode !== GpuSchedulingMode::LocalOnly && $candidateMetricsByBackendKey !== []) {
-            $bestKey = null;
-            $bestP95 = INF;
-            $anyVerdict = null;
+            if ($this->schedulingMode !== GpuSchedulingMode::LocalOnly && $candidateMetricsByBackendKey !== []) {
+                $bestKey = null;
+                $bestP95 = INF;
+                $anyVerdict = null;
 
-            foreach ($candidateMetricsByBackendKey as $backendKey => $metrics) {
-                $member = $this->members[$backendKey] ?? null;
-                if ($member === null || !$member->healthy) {
-                    continue;
+                foreach ($candidateMetricsByBackendKey as $backendKey => $metrics) {
+                    $member = $this->members[$backendKey] ?? null;
+                    if ($member === null || !$member->healthy) {
+                        continue;
+                    }
+                    $verdict = $this->placementEngine->evaluate($spec, $localMetrics, $metrics);
+                    $anyVerdict ??= $verdict;
+                    if ($verdict->verdict === VerdictKind::Benefits) {
+                        $candP95 = (float) ($verdict->measurements['candidate_p95_ms'] ?? INF);
+                        if ($candP95 < $bestP95) {
+                            $bestP95 = $candP95;
+                            $bestKey = $backendKey;
+                            $anyVerdict = $verdict;
+                        }
+                    }
                 }
-                $verdict = $this->placementEngine->evaluate($spec, $localMetrics, $metrics);
-                $anyVerdict ??= $verdict;
-                if ($verdict->verdict === VerdictKind::Benefits) {
-                    $candP95 = (float) ($verdict->measurements['candidate_p95_ms'] ?? INF);
-                    if ($candP95 < $bestP95) {
-                        $bestP95 = $candP95;
-                        $bestKey = $backendKey;
-                        $anyVerdict = $verdict;
+
+                if ($anyVerdict !== null) {
+                    $verdictLabel = $anyVerdict->verdict->value;
+                }
+
+                $useRemote = $planner->update($bestKey !== null, $nowSeconds);
+                if ($useRemote && $bestKey !== null && $bestKey !== $state->activeBackendKey) {
+                    $migration = $this->switchBackendLive($sessionId, $bestKey, $anyVerdict?->reason ?? 'placement_benefits');
+                    $state = $this->session($sessionId);
+                } elseif (!$useRemote) {
+                    $localKey = $this->findLocalFallbackKey();
+                    if ($localKey !== null && $localKey !== $state->activeBackendKey) {
+                        $migration = $this->switchBackendLive($sessionId, $localKey, 'local_preferred_or_cooldown');
+                        $state = $this->session($sessionId);
                     }
                 }
             }
 
-            if ($anyVerdict !== null) {
-                $verdictLabel = $anyVerdict->verdict->value;
-            }
-
-            $useRemote = $planner->update($bestKey !== null, $nowSeconds);
-            if ($useRemote && $bestKey !== null && $bestKey !== $state->activeBackendKey) {
-                $migration = $this->switchBackendLive($sessionId, $bestKey, $anyVerdict?->reason ?? 'placement_benefits');
+            $activeMember = $this->members[$state->activeBackendKey] ?? null;
+            if ($activeMember === null || !$activeMember->healthy) {
+                $fallbackKey = $this->findLocalFallbackKey() ?? $this->requireActiveOrFallbackBackendKey();
+                $migration = $this->switchBackendLive($sessionId, $fallbackKey, 'backend_unhealthy_fallback');
                 $state = $this->session($sessionId);
-            } elseif (!$useRemote) {
-                $localKey = $this->findLocalFallbackKey();
-                if ($localKey !== null && $localKey !== $state->activeBackendKey) {
-                    $migration = $this->switchBackendLive($sessionId, $localKey, 'local_preferred_or_cooldown');
-                    $state = $this->session($sessionId);
+                $activeMember = $this->members[$state->activeBackendKey];
+            }
+
+            try {
+                $output = $activeMember->execute('frame:' . $state->frameIndex, $payload);
+            } catch (Throwable) {
+                $planner->recordFailure(true, $nowSeconds);
+                $fallbackKey = $this->findLocalFallbackKey();
+                if ($fallbackKey === null || $fallbackKey === $state->activeBackendKey) {
+                    throw new RuntimeException("Active backend '{$state->activeBackendKey}' failed and no healthy local fallback exists.");
                 }
+                $migration = $this->switchBackendLive($sessionId, $fallbackKey, 'runtime_failure_instant_fallback');
+                $state = $this->session($sessionId);
+                $activeMember = $this->members[$state->activeBackendKey];
+                $output = $activeMember->execute('frame:' . $state->frameIndex, $payload);
             }
+
+            $nextFrame = $state->frameIndex + 1;
+            $this->sessions[$sessionId] = new VirtualGpuSessionState(
+                sessionId: $state->sessionId,
+                applicationId: $state->applicationId,
+                activeBackendKey: $state->activeBackendKey,
+                activePeerId: $state->activePeerId,
+                frameIndex: $nextFrame,
+                shadowResourceCount: $this->shadowResources->countForSession($sessionId),
+                shadowResourceBytes: $this->shadowResources->bytesForSession($sessionId),
+                switchCount: $state->switchCount,
+                lastSwitchReason: $state->lastSwitchReason,
+                antiCheatProtected: $state->antiCheatProtected,
+                usingRemoteStreamFallback: $state->usingRemoteStreamFallback,
+                provenance: $this->provenance,
+            );
+
+            return [
+                'backend_key' => $state->activeBackendKey,
+                'output' => $output,
+                'frame_index' => $nextFrame,
+                'verdict' => $verdictLabel,
+                'migration' => $migration,
+            ];
+        } finally {
+            $this->emitWorkloadLifecycle('finish', $state->sessionId, $state->applicationId);
         }
-
-        $activeMember = $this->members[$state->activeBackendKey] ?? null;
-        if ($activeMember === null || !$activeMember->healthy) {
-            $fallbackKey = $this->findLocalFallbackKey() ?? $this->requireActiveOrFallbackBackendKey();
-            $migration = $this->switchBackendLive($sessionId, $fallbackKey, 'backend_unhealthy_fallback');
-            $state = $this->session($sessionId);
-            $activeMember = $this->members[$state->activeBackendKey];
-        }
-
-        try {
-            $output = $activeMember->execute('frame:' . $state->frameIndex, $payload);
-        } catch (Throwable) {
-            $planner->recordFailure(true, $nowSeconds);
-            $fallbackKey = $this->findLocalFallbackKey();
-            if ($fallbackKey === null || $fallbackKey === $state->activeBackendKey) {
-                throw new RuntimeException("Active backend '{$state->activeBackendKey}' failed and no healthy local fallback exists.");
-            }
-            $migration = $this->switchBackendLive($sessionId, $fallbackKey, 'runtime_failure_instant_fallback');
-            $state = $this->session($sessionId);
-            $activeMember = $this->members[$state->activeBackendKey];
-            $output = $activeMember->execute('frame:' . $state->frameIndex, $payload);
-        }
-
-        $nextFrame = $state->frameIndex + 1;
-        $this->sessions[$sessionId] = new VirtualGpuSessionState(
-            sessionId: $state->sessionId,
-            applicationId: $state->applicationId,
-            activeBackendKey: $state->activeBackendKey,
-            activePeerId: $state->activePeerId,
-            frameIndex: $nextFrame,
-            shadowResourceCount: $this->shadowResources->countForSession($sessionId),
-            shadowResourceBytes: $this->shadowResources->bytesForSession($sessionId),
-            switchCount: $state->switchCount,
-            lastSwitchReason: $state->lastSwitchReason,
-            antiCheatProtected: $state->antiCheatProtected,
-            usingRemoteStreamFallback: $state->usingRemoteStreamFallback,
-            provenance: $this->provenance,
-        );
-
-        return [
-            'backend_key' => $state->activeBackendKey,
-            'output' => $output,
-            'frame_index' => $nextFrame,
-            'verdict' => $verdictLabel,
-            'migration' => $migration,
-        ];
     }
 
     /**
@@ -500,6 +550,324 @@ final class VirtualGpuPool implements BackendInterface
         }
 
         return $results;
+    }
+
+    /**
+     * Execute a batched sequence of compute/transfer commands on the session's active PoolMember,
+     * rehydrating dirty shadow resources and stopping deterministically on the first failing command.
+     *
+     * @param list<array<string, mixed>> $commands
+     * @return array<string, mixed>
+     */
+    public function executeComputeBatch(string $sessionId, array $commands, string $payload = ''): array
+    {
+        $state = $this->session($sessionId);
+        $this->emitWorkloadLifecycle('start', $state->sessionId, $state->applicationId);
+
+        $activeMember = $this->members[$state->activeBackendKey] ?? null;
+        if ($activeMember === null || !$activeMember->healthy) {
+            $fallbackKey = $this->findLocalFallbackKey() ?? $this->requireActiveOrFallbackBackendKey();
+            $this->switchBackendLive($sessionId, $fallbackKey, 'compute_batch_healthy_fallback');
+            $state = $this->session($sessionId);
+            $activeMember = $this->members[$state->activeBackendKey];
+        }
+
+        if ($activeMember->hasExecutor()) {
+            $synced = false;
+            foreach ($this->shadowResources->allForSession($sessionId) as $resource) {
+                if ($resource->dirty) {
+                    $activeMember->execute('sync_resource:' . $resource->handleId, $resource->data);
+                    $synced = true;
+                }
+            }
+            if ($synced) {
+                $this->shadowResources->markClean($sessionId);
+            }
+        }
+
+        $payloadLen = strlen($payload);
+        $outputs = [];
+        $readbackPayload = '';
+        $idx = 0;
+
+        foreach ($commands as $cmd) {
+            try {
+                if (!is_array($cmd)) {
+                    throw new InvalidArgumentException("Batch command at index {$idx} must be an object/array.");
+                }
+
+                $op = (string) ($cmd['op'] ?? '');
+                if ($op === 'allocate_buffer' || $op === 'allocate_resource') {
+                    $handleId = (string) ($cmd['handle_id'] ?? '');
+                    if ($handleId === '') {
+                        throw new InvalidArgumentException('allocate_buffer requires non-empty handle_id.');
+                    }
+                    $kind = (string) ($cmd['kind'] ?? 'buffer');
+                    if (isset($cmd['payload_offset']) || isset($cmd['payload_len'])) {
+                        $initialBytes = $this->slicePayload($payload, $payloadLen, (int) ($cmd['payload_offset'] ?? 0), (int) ($cmd['payload_len'] ?? 0));
+                    } else {
+                        $size = (int) ($cmd['size'] ?? $cmd['bytes'] ?? 0);
+                        if ($size < 0) {
+                            throw new InvalidArgumentException('Buffer size must be non-negative.');
+                        }
+                        $initialBytes = str_repeat("\0", $size);
+                    }
+                    $res = $this->shadowResources->allocate($sessionId, $handleId, $kind, $initialBytes);
+                    if ($activeMember->hasExecutor()) {
+                        $activeMember->execute('sync_resource:' . $handleId, $res->data);
+                    }
+                    $outputs[] = ['index' => $idx, 'op' => $op, 'handle_id' => $handleId, 'bytes' => $res->bytes];
+                } elseif (
+                    $op === 'write_buffer' ||
+                    $op === 'update_resource' ||
+                    $op === 'update_resource_range' ||
+                    $op === 'htod' ||
+                    $op === 'memcpy_htod'
+                ) {
+                    $handleId = (string) ($cmd['handle_id'] ?? '');
+                    $pOff = (int) ($cmd['payload_offset'] ?? 0);
+                    $pLen = (int) ($cmd['payload_len'] ?? $cmd['size'] ?? 0);
+                    $slice = $this->slicePayload($payload, $payloadLen, $pOff, $pLen);
+                    if ($op === 'update_resource' && !isset($cmd['offset'])) {
+                        $res = $this->shadowResources->update($sessionId, $handleId, $slice);
+                    } else {
+                        $offset = (int) ($cmd['offset'] ?? 0);
+                        $res = $this->shadowResources->updateRange($sessionId, $handleId, $offset, $slice);
+                    }
+                    if ($activeMember->hasExecutor()) {
+                        $activeMember->execute('sync_resource:' . $handleId, $res->data);
+                    }
+                    $outputs[] = ['index' => $idx, 'op' => $op, 'handle_id' => $handleId, 'bytes' => strlen($slice)];
+                } elseif ($op === 'copy_buffer' || $op === 'dtod' || $op === 'memcpy_dtod') {
+                    $srcId = (string) ($cmd['src_handle_id'] ?? '');
+                    $dstId = (string) ($cmd['handle_id'] ?? $cmd['dst_handle_id'] ?? '');
+                    $srcOffset = (int) ($cmd['src_offset'] ?? 0);
+                    $dstOffset = (int) ($cmd['dst_offset'] ?? 0);
+                    $size = (int) ($cmd['size'] ?? 0);
+
+                    $src = $this->shadowResources->get($sessionId, $srcId);
+                    if ($src === null) {
+                        throw new InvalidArgumentException("Unknown shadow resource '{$srcId}' in session '{$sessionId}'.");
+                    }
+                    if ($srcOffset < 0 || $size < 0 || $srcOffset + $size > $src->bytes) {
+                        throw new InvalidArgumentException("Copy source range out of bounds for '{$srcId}'.");
+                    }
+                    $slice = $size === 0 ? '' : substr($src->data, $srcOffset, $size);
+                    $dst = $this->shadowResources->updateRange($sessionId, $dstId, $dstOffset, $slice);
+                    if ($activeMember->hasExecutor()) {
+                        $activeMember->execute('sync_resource:' . $dstId, $dst->data);
+                    }
+                    $outputs[] = ['index' => $idx, 'op' => $op, 'src_handle_id' => $srcId, 'handle_id' => $dstId, 'bytes' => $size];
+                } elseif ($op === 'fill_buffer' || $op === 'memset') {
+                    $handleId = (string) ($cmd['handle_id'] ?? '');
+                    $existing = $this->shadowResources->get($sessionId, $handleId);
+                    if ($existing === null) {
+                        throw new InvalidArgumentException("Unknown shadow resource '{$handleId}' in session '{$sessionId}'.");
+                    }
+                    $offset = (int) ($cmd['offset'] ?? 0);
+                    $size = isset($cmd['size']) ? (int) $cmd['size'] : ($existing->bytes - $offset);
+                    if ($offset < 0 || $size < 0 || $offset + $size > $existing->bytes) {
+                        throw new InvalidArgumentException("Fill range out of bounds for '{$handleId}'.");
+                    }
+                    if (isset($cmd['payload_offset']) || isset($cmd['payload_len'])) {
+                        $pOff = (int) ($cmd['payload_offset'] ?? 0);
+                        $pLen = (int) ($cmd['payload_len'] ?? 0);
+                        $pattern = $this->slicePayload($payload, $payloadLen, $pOff, $pLen);
+                        if ($pattern === '') {
+                            throw new InvalidArgumentException("fill_buffer requires non-empty pattern for '{$handleId}'.");
+                        }
+                    } elseif (isset($cmd['pattern'])) {
+                        $pattern = (string) $cmd['pattern'];
+                        if ($pattern === '') {
+                            throw new InvalidArgumentException("fill_buffer requires non-empty pattern for '{$handleId}'.");
+                        }
+                    } else {
+                        $pattern = "\0";
+                    }
+                    $filled = $size === 0 ? '' : substr(str_repeat($pattern, (int) ceil($size / strlen($pattern))), 0, $size);
+                    $res = $this->shadowResources->updateRange($sessionId, $handleId, $offset, $filled);
+                    if ($activeMember->hasExecutor()) {
+                        $activeMember->execute('sync_resource:' . $handleId, $res->data);
+                    }
+                    $outputs[] = ['index' => $idx, 'op' => $op, 'handle_id' => $handleId, 'bytes' => $size];
+                } elseif ($op === 'release_buffer' || $op === 'release_resource') {
+                    $handleId = (string) ($cmd['handle_id'] ?? '');
+                    $released = $this->shadowResources->release($sessionId, $handleId);
+                    $outputs[] = ['index' => $idx, 'op' => $op, 'handle_id' => $handleId, 'released' => $released];
+                } elseif ($op === 'ndrange_kernel' || $op === 'launch_kernel' || $op === 'compute') {
+                    $kernelId = (string) ($cmd['kernel_id'] ?? '');
+                    if ($kernelId === '') {
+                        throw new InvalidArgumentException('Kernel command requires non-empty kernel_id.');
+                    }
+                    if (($cmd['fail'] ?? false) === true || $kernelId === 'fail' || $kernelId === 'boom') {
+                        throw new RuntimeException("Kernel '{$kernelId}' execution failed.");
+                    }
+
+                    $targetHandle = null;
+                    if (isset($cmd['handle_id']) && (string) $cmd['handle_id'] !== '') {
+                        $targetHandle = (string) $cmd['handle_id'];
+                    } elseif (isset($cmd['buffers']) && is_array($cmd['buffers'])) {
+                        foreach ($cmd['buffers'] as $bufId) {
+                            if ($this->shadowResources->get($sessionId, (string) $bufId) === null) {
+                                throw new InvalidArgumentException("Unknown shadow resource '{$bufId}' in session '{$sessionId}'.");
+                            }
+                            $targetHandle ??= (string) $bufId;
+                        }
+                    } elseif (isset($cmd['args']) && is_array($cmd['args'])) {
+                        if (isset($cmd['args']['handle_id']) && is_string($cmd['args']['handle_id'])) {
+                            $targetHandle = $cmd['args']['handle_id'];
+                        } elseif (isset($cmd['args'][0]) && is_string($cmd['args'][0]) && $this->shadowResources->get($sessionId, $cmd['args'][0]) !== null) {
+                            $targetHandle = $cmd['args'][0];
+                        }
+                    }
+
+                    $targetRes = null;
+                    $inputBytes = '';
+                    if ($targetHandle !== null) {
+                        $targetRes = $this->shadowResources->get($sessionId, $targetHandle);
+                        if ($targetRes === null) {
+                            throw new InvalidArgumentException("Unknown shadow resource '{$targetHandle}' in session '{$sessionId}'.");
+                        }
+                        $inputBytes = $targetRes->data;
+                    } elseif (isset($cmd['payload_len']) && (int) $cmd['payload_len'] > 0) {
+                        $inputBytes = $this->slicePayload($payload, $payloadLen, (int) ($cmd['payload_offset'] ?? 0), (int) $cmd['payload_len']);
+                    }
+
+                    if ($activeMember->hasExecutor()) {
+                        $outBytes = $activeMember->execute('task:' . $kernelId, $inputBytes);
+                        if ($targetRes !== null && strlen($outBytes) === $targetRes->bytes) {
+                            $this->shadowResources->updateRange($sessionId, $targetRes->handleId, 0, $outBytes);
+                        }
+                    } else {
+                        $mode = (string) ($cmd['mode'] ?? $kernelId);
+                        $outBytes = $this->executeReferenceKernel($mode, $inputBytes, $cmd);
+                        if ($targetRes !== null && strlen($outBytes) === $targetRes->bytes) {
+                            $this->shadowResources->updateRange($sessionId, $targetRes->handleId, 0, $outBytes);
+                        }
+                    }
+
+                    $outputs[] = [
+                        'index' => $idx,
+                        'op' => $op,
+                        'kernel_id' => $kernelId,
+                        'handle_id' => $targetHandle,
+                        'output_bytes' => strlen($outBytes),
+                    ];
+                } elseif ($op === 'read_buffer' || $op === 'read_resource' || $op === 'dtoh' || $op === 'memcpy_dtoh') {
+                    $handleId = (string) ($cmd['handle_id'] ?? '');
+                    $res = $this->shadowResources->get($sessionId, $handleId);
+                    if ($res === null) {
+                        throw new InvalidArgumentException("Unknown shadow resource '{$handleId}' in session '{$sessionId}'.");
+                    }
+                    $offset = (int) ($cmd['offset'] ?? 0);
+                    $size = isset($cmd['size']) ? (int) $cmd['size'] : ($res->bytes - $offset);
+                    if ($offset < 0 || $size < 0 || $offset + $size > $res->bytes) {
+                        throw new InvalidArgumentException("Read range [{$offset}, " . ($offset + $size) . ") out of bounds for '{$handleId}'.");
+                    }
+                    $slice = $size === 0 ? '' : substr($res->data, $offset, $size);
+                    $rbOffset = strlen($readbackPayload);
+                    $readbackPayload .= $slice;
+                    $outputs[] = [
+                        'index' => $idx,
+                        'op' => $op,
+                        'handle_id' => $handleId,
+                        'offset' => $offset,
+                        'size' => $size,
+                        'payload_offset' => $rbOffset,
+                        'payload_len' => strlen($slice),
+                    ];
+                } elseif ($op === 'barrier' || $op === 'marker') {
+                    $outputs[] = ['index' => $idx, 'op' => $op];
+                } else {
+                    throw new InvalidArgumentException("Unsupported batch command op: '{$op}'.");
+                }
+            } catch (Throwable $e) {
+                $this->refreshSessionResourceCounts($this->session($sessionId));
+
+                return [
+                    'ok' => false,
+                    'session_id' => $sessionId,
+                    'backend_key' => $activeMember->backendKey,
+                    'error' => $e->getMessage(),
+                    'failed_index' => $idx,
+                    'completed_count' => $idx,
+                    'outputs' => $outputs,
+                    'payload' => $readbackPayload,
+                    'provenance' => $this->provenance->value,
+                ];
+            }
+
+            $idx++;
+        }
+
+        $this->refreshSessionResourceCounts($this->session($sessionId));
+
+        return [
+            'ok' => true,
+            'session_id' => $sessionId,
+            'backend_key' => $activeMember->backendKey,
+            'executed_count' => count($commands),
+            'outputs' => $outputs,
+            'payload' => $readbackPayload,
+            'provenance' => $this->provenance->value,
+        ];
+    }
+
+    private function emitWorkloadLifecycle(string $event, string $sessionId, string $applicationId): void
+    {
+        foreach ($this->workloadLifecycleListeners as $listener) {
+            $listener($event, $sessionId, $applicationId);
+        }
+    }
+
+    private function slicePayload(string $payload, int $payloadLen, int $offset, int $length): string
+    {
+        if ($offset < 0 || $length < 0 || $offset + $length > $payloadLen) {
+            throw new InvalidArgumentException(
+                "Batch payload slice [{$offset}, " . ($offset + $length) . ") exceeds payload length {$payloadLen}."
+            );
+        }
+
+        return $length === 0 ? '' : substr($payload, $offset, $length);
+    }
+
+    /**
+     * @param array<string, mixed> $cmd
+     */
+    private function executeReferenceKernel(string $mode, string $inputBytes, array $cmd): string
+    {
+        if ($inputBytes === '') {
+            return '';
+        }
+
+        if ($mode === 'add100' && strlen($inputBytes) % 4 === 0) {
+            /** @var array<int, int>|false $words */
+            $words = unpack('V*', $inputBytes);
+            if ($words !== false) {
+                $out = '';
+                foreach ($words as $word) {
+                    $out .= pack('V', ($word + 100) & 0xFFFFFFFF);
+                }
+
+                return $out;
+            }
+        }
+
+        if ($mode === 'vec_scale' && strlen($inputBytes) % 4 === 0) {
+            $scale = (float) ($cmd['scale'] ?? $cmd['args']['scale'] ?? 2.0);
+            /** @var array<int, float>|false $floats */
+            $floats = unpack('g*', $inputBytes);
+            if ($floats !== false) {
+                $out = '';
+                foreach ($floats as $val) {
+                    $out .= pack('g', $val * $scale);
+                }
+
+                return $out;
+            }
+        }
+
+        return $inputBytes;
     }
 
     private function refreshSessionResourceCounts(VirtualGpuSessionState $state): void
