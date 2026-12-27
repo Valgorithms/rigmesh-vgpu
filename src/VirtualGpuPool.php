@@ -23,6 +23,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\GpuSchedulingMode;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\VerdictKind;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 
 use function React\Promise\resolve;
 
@@ -124,6 +125,29 @@ final class VirtualGpuPool implements BackendInterface
     public function discover(): PromiseInterface
     {
         $desc = $this->descriptor();
+        $domainPeers = [];
+        $distinctDomains = [];
+        foreach ($this->members as $member) {
+            if (!$member->healthy) {
+                continue;
+            }
+            $peerKey = $member->peerId ?? ($member->isLocal ? 'local' : $member->backendKey);
+            $domain = $member->effectiveHostDomain();
+            $distinctDomains[HostDomain::effectiveDomain($domain, $peerKey)] = true;
+            if ($domain !== null) {
+                $domainPeers[$domain][$peerKey] = true;
+            }
+        }
+        $colocatedMemberCount = 0;
+        foreach ($this->members as $member) {
+            if (!$member->healthy) {
+                continue;
+            }
+            $domain = $member->effectiveHostDomain();
+            if ($domain !== null && count($domainPeers[$domain] ?? []) > 1) {
+                $colocatedMemberCount++;
+            }
+        }
 
         return resolve([
             new DeviceInfo(
@@ -142,6 +166,8 @@ final class VirtualGpuPool implements BackendInterface
                     'scheduling_mode' => $desc->schedulingMode->value,
                     'supports_live_switch' => $desc->supportsLiveSwitch,
                     'supports_remote_stream_fallback' => $desc->supportsRemoteStreamFallback,
+                    'distinct_host_domains' => count($distinctDomains),
+                    'colocated_member_count' => $colocatedMemberCount,
                 ],
             ),
         ]);
@@ -151,11 +177,26 @@ final class VirtualGpuPool implements BackendInterface
     {
         $healthyDevices = [];
         $totalMemory = 0;
+        /** @var array<string, array<string, int>> $domainPeerMemory */
+        $domainPeerMemory = [];
 
         foreach ($this->members as $member) {
             if ($member->healthy) {
                 $healthyDevices[] = $member->device;
-                $totalMemory += max(0, (int) ($member->device->memoryBytes ?? 0));
+                $mem = max(0, (int) ($member->device->memoryBytes ?? 0));
+                $domain = $member->effectiveHostDomain();
+                if ($domain === null) {
+                    $totalMemory += $mem;
+                } else {
+                    $peerKey = $member->peerId ?? ($member->isLocal ? 'local' : $member->backendKey);
+                    $domainPeerMemory[$domain][$peerKey] = ($domainPeerMemory[$domain][$peerKey] ?? 0) + $mem;
+                }
+            }
+        }
+
+        foreach ($domainPeerMemory as $peerTotals) {
+            if ($peerTotals !== []) {
+                $totalMemory += max($peerTotals);
             }
         }
 
@@ -393,12 +434,17 @@ final class VirtualGpuPool implements BackendInterface
                 $bestP95 = INF;
                 $anyVerdict = null;
 
+                $localFallbackKey = $this->findLocalFallbackKey() ?? $state->activeBackendKey;
+                $localHostDomain = ($this->members[$localFallbackKey] ?? null)?->effectiveHostDomain();
+                $effectiveLocal = self::withHostDomain($localMetrics, $localHostDomain);
+
                 foreach ($candidateMetricsByBackendKey as $backendKey => $metrics) {
                     $member = $this->members[$backendKey] ?? null;
                     if ($member === null || !$member->healthy) {
                         continue;
                     }
-                    $verdict = $this->placementEngine->evaluate($spec, $localMetrics, $metrics);
+                    $effectiveCand = self::withHostDomain($metrics, $member->effectiveHostDomain());
+                    $verdict = $this->placementEngine->evaluate($spec, $effectiveLocal, $effectiveCand);
                     $anyVerdict ??= $verdict;
                     if ($verdict->verdict === VerdictKind::Benefits) {
                         $candP95 = (float) ($verdict->measurements['candidate_p95_ms'] ?? INF);
@@ -811,6 +857,40 @@ final class VirtualGpuPool implements BackendInterface
             'payload' => $readbackPayload,
             'provenance' => $this->provenance->value,
         ];
+    }
+
+    private static function withHostDomain(CandidateMetrics $metrics, ?string $hostDomain): CandidateMetrics
+    {
+        $normalized = HostDomain::normalize($hostDomain);
+        if ($metrics->hostDomain !== null || $normalized === null) {
+            return $metrics;
+        }
+
+        return new CandidateMetrics(
+            targetDeviceId: $metrics->targetDeviceId,
+            targetPeerId: $metrics->targetPeerId,
+            isRemote: $metrics->isRemote,
+            sampleCount: $metrics->sampleCount,
+            accuracyPassed: $metrics->accuracyPassed,
+            coldStartMs: $metrics->coldStartMs,
+            serializeMs: $metrics->serializeMs,
+            wireRttP50Ms: $metrics->wireRttP50Ms,
+            wireRttP95Ms: $metrics->wireRttP95Ms,
+            remoteQueueMs: $metrics->remoteQueueMs,
+            computeP50Ms: $metrics->computeP50Ms,
+            computeP95Ms: $metrics->computeP95Ms,
+            deserializeMs: $metrics->deserializeMs,
+            jitterMs: $metrics->jitterMs,
+            missRate: $metrics->missRate,
+            hostCpuPercent: $metrics->hostCpuPercent,
+            hostGpuPercent: $metrics->hostGpuPercent,
+            localContentionGpuPercent: $metrics->localContentionGpuPercent,
+            localContentionCpuPercent: $metrics->localContentionCpuPercent,
+            remoteOnBattery: $metrics->remoteOnBattery,
+            remoteBatteryPercent: $metrics->remoteBatteryPercent,
+            provenance: $metrics->provenance,
+            hostDomain: $normalized,
+        );
     }
 
     private function emitWorkloadLifecycle(string $event, string $sessionId, string $applicationId): void

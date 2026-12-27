@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Valgorithms\Rigmesh\Vgpu;
 
 use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 
 final class PoolMember
 {
@@ -22,8 +23,14 @@ final class PoolMember
         public readonly float $weight = 1.0,
         public readonly bool $isLocal = true,
         ?callable $executor = null,
+        public readonly ?string $hostDomain = null,
     ) {
         $this->executor = $executor;
+    }
+
+    public function effectiveHostDomain(): ?string
+    {
+        return HostDomain::normalize($this->hostDomain ?? $this->device->hostDomain);
     }
 
     public function hasExecutor(): bool
