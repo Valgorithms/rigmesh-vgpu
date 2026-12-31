@@ -24,6 +24,9 @@ final class IcdBridgeServer
     private readonly FrameCodec $codec;
     private ?SocketServer $server = null;
 
+    /** @var array<int, ConnectionInterface> */
+    private array $connections = [];
+
     public function __construct(
         private readonly VirtualGpuPool $pool,
         private readonly string $authToken,
@@ -56,10 +59,17 @@ final class IcdBridgeServer
             $this->server->close();
             $this->server = null;
         }
+        $active = $this->connections;
+        $this->connections = [];
+        foreach ($active as $conn) {
+            $conn->close();
+        }
     }
 
     private function handleConnection(ConnectionInterface $conn): void
     {
+        $connId = spl_object_id($conn);
+        $this->connections[$connId] = $conn;
         $buffer = '';
         /** @var array<string, true> $connectionSessions */
         $connectionSessions = [];
@@ -96,7 +106,8 @@ final class IcdBridgeServer
             }
         });
 
-        $conn->on('close', function () use (&$connectionSessions): void {
+        $conn->on('close', function () use ($connId, &$connectionSessions): void {
+            unset($this->connections[$connId]);
             foreach (array_keys($connectionSessions) as $sid) {
                 try {
                     $this->pool->closeSession($sid);
